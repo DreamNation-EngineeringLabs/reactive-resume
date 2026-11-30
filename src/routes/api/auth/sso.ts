@@ -4,6 +4,7 @@ import { setResponseHeader } from "@tanstack/react-start/server";
 // @ts-expect-error
 import jwt from "jsonwebtoken";
 import { auth, DEFAULT_RESUME_USER_ORG_ID, DEFAULT_RESUME_USER_TENANT_ID } from "@/integrations/auth/config";
+import { resyncSsoPassword } from "@/integrations/auth/sso-password";
 import { dlog } from "@/utils/debug";
 import { env } from "@/utils/env";
 
@@ -103,30 +104,44 @@ async function handler({ request }: { request: Request }) {
 		// Generate deterministic password (32 bytes -> 64 hex chars, fitting maxPasswordLength: 64)
 		const password = scryptSync(decoded.email, secret, 32).toString("hex");
 
-		// Try to sign in
-		let response = await auth.api.signInEmail({
-			body: {
-				email: decoded.email,
-				password,
-			},
-			asResponse: true,
-		});
-		dlog("sso", "signin:attempt", { traceId, ok: response.ok, status: response.status });
-
-		// If sign in fails, try to sign up
-		if (!response.ok) {
-			response = await auth.api.signUpEmail({
+		const signIn = () =>
+			auth.api.signInEmail({
 				body: {
 					email: decoded.email,
 					password,
-					name: decoded.name,
-					username: decoded.username || decoded.email.split("@")[0],
-					tenantId: resolvedTenantId,
-					organisationId: resolvedOrganisationId,
 				},
 				asResponse: true,
 			});
-			dlog("sso", "signup:attempt", { traceId, ok: response.ok, status: response.status });
+
+		// Try to sign in
+		let response = await signIn();
+		dlog("sso", "signin:attempt", { traceId, ok: response.ok, status: response.status });
+
+		if (!response.ok) {
+			// The derived password no longer matches the stored one — most often because the
+			// main app's JWT secret was rotated. The token is verified, so the identity is
+			// proven: re-sync the stored password, or sign the user up if they are new.
+			const resync = await resyncSsoPassword(decoded.email, password);
+			dlog("sso", "password:resync", { traceId, resync });
+
+			if (resync === "no_user") {
+				response = await auth.api.signUpEmail({
+					body: {
+						email: decoded.email,
+						password,
+						name: decoded.name,
+						username: decoded.username || decoded.email.split("@")[0],
+						tenantId: resolvedTenantId,
+						organisationId: resolvedOrganisationId,
+					},
+					asResponse: true,
+				});
+				dlog("sso", "signup:attempt", { traceId, ok: response.ok, status: response.status });
+			} else {
+				console.warn(`[SSOTrace:${traceId}] password re-synced for existing user (${resync})`);
+				response = await signIn();
+				dlog("sso", "signin:retry", { traceId, ok: response.ok, status: response.status });
+			}
 		}
 
 		if (!response.ok) {
@@ -229,7 +244,11 @@ async function handler({ request }: { request: Request }) {
 		const ssoContextHash = encodeURIComponent(JSON.stringify(ssoContext));
 		const destinationWithHash = `${destination}#sso=${ssoContextHash}`;
 
-		console.log("[SSO] setCookies handed to framework:", setCookies.length, setCookies.map((c) => c.split("=")[0]));
+		console.log(
+			"[SSO] setCookies handed to framework:",
+			setCookies.length,
+			setCookies.map((c) => c.split("=")[0]),
+		);
 
 		return new Response(null, {
 			status: 302,
@@ -239,8 +258,15 @@ async function handler({ request }: { request: Request }) {
 			},
 		});
 	} catch (e) {
-		console.error(`[SSOTrace:${traceId}] token:verify_failed`, e);
-		return errorRedirect("invalid_token");
+		// Only a token that fails verification is an invalid token. Anything else (sign-up
+		// conflict, database error) used to be reported as invalid_token too, which hid the
+		// real cause when existing users were locked out after a secret rotation.
+		if (e instanceof jwt.JsonWebTokenError) {
+			console.error(`[SSOTrace:${traceId}] token:verify_failed`, e);
+			return errorRedirect("invalid_token");
+		}
+		console.error(`[SSOTrace:${traceId}] sso:failed`, e);
+		return errorRedirect("sso_failed");
 	}
 }
 
