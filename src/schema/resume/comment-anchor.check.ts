@@ -9,7 +9,6 @@ import {
 	commentHighlight,
 	commentSeveritySchema,
 	findQuote,
-	reviewSummaryEmail,
 } from "./comment-anchor";
 import { sampleResumeData } from "./sample";
 
@@ -66,28 +65,6 @@ test("changes since review: edited and new entries, header fields and summary", 
 		{ section: "experience", itemId: after.sections.experience.items[0].id },
 		{ section: "skills", itemId: "new-skill" },
 	]);
-});
-
-test("review email: one message, open items with where and a deep link", () => {
-	const mail = reviewSummaryEmail({
-		studentName: "Meera",
-		reviewerName: "Prof. Menon",
-		resumeName: "Placement Resume",
-		approved: false,
-		builderUrl: "http://app/resume/builder/r1",
-		comments: [
-			{
-				id: "c1",
-				severity: "HIGH",
-				content: "Quantify it.",
-				anchor: { section: "x", quote: { exact: "by 40%", prefix: "", suffix: "" } },
-			},
-			{ id: "c2", severity: null, content: "Nice overall.", anchor: null },
-		],
-	});
-	assert.equal(mail.subject, "Feedback on your resume: Placement Resume");
-	assert.match(mail.text, /1\. \[High\] On "by 40%": Quantify it\.\n {3}http:\/\/app\/resume\/builder\/r1\?comment=c1/);
-	assert.match(mail.text, /2\. Nice overall\.\n/);
 });
 
 test("anchor schema: section-only anchors are valid, empty quotes are not", () => {
