@@ -742,6 +742,49 @@ export async function getPlacementOfficerUserIds(tenantId: string): Promise<stri
 	return rows.map((r) => r.user_id);
 }
 
+/**
+ * Polymath account per email (lower-cased): id, name, college and enrolled section, picking the same
+ * row per email as getEngLabsUserByEmail. One query for many users, e.g. every student of a bulk approval.
+ */
+export async function getEngLabsPeopleByEmails(
+	emails: string[],
+): Promise<Map<string, { id: string; name: string; tenantId?: string; sectionId?: string }>> {
+	const pool = getEngLabsPool();
+	const people = new Map<string, { id: string; name: string; tenantId?: string; sectionId?: string }>();
+	if (!pool || emails.length === 0) return people;
+
+	const { rows } = await pool.query<{
+		email: string;
+		id: string;
+		name: string;
+		tenant_id: string | null;
+		enrollment_unit_id: string | null;
+	}>(
+		`SELECT DISTINCT ON (LOWER(TRIM(u.email))) LOWER(TRIM(u.email)) AS email, u.id, u.name, u.tenant_id,
+		        u.enrollment_unit_id
+		 FROM users u
+		 WHERE LOWER(TRIM(u.email)) = ANY($1)
+		 ORDER BY LOWER(TRIM(u.email)), CASE UPPER(u.type::text)
+		   WHEN 'INSTRUCTOR' THEN 0
+		   WHEN 'FACULTY' THEN 0
+		   WHEN 'PLACEMENT_OFFICER' THEN 0
+		   WHEN 'ADMIN' THEN 0
+		   ELSE 1
+		 END,
+		 u.id`,
+		[[...new Set(emails.map((e) => e.trim().toLowerCase()))]],
+	);
+	for (const r of rows) {
+		people.set(r.email, {
+			id: r.id,
+			name: r.name,
+			tenantId: r.tenant_id ?? undefined,
+			sectionId: r.enrollment_unit_id ?? undefined,
+		});
+	}
+	return people;
+}
+
 /** Tenant per email (lower-cased), picking the same row per email as getEngLabsUserByEmail. One query for many users. */
 export async function getEngLabsTenantsByEmails(emails: string[]): Promise<Map<string, string>> {
 	const pool = getEngLabsPool();

@@ -74,16 +74,17 @@ export type PostOptions = {
 export type PostResult = { ok: true; attempts: number } | { ok: false; attempts: number; reason: string };
 
 /**
- * POSTs the notice, retrying a timeout, a network error or a 5xx. A 4xx is not
- * retried: the request itself is wrong and will be wrong again.
+ * POSTs JSON to one of the API's internal routes, retrying a timeout, a network
+ * error or a 5xx. A 4xx is not retried: the request itself is wrong and will be
+ * wrong again.
  */
-export async function postRevisionNotice(notice: RevisionNotice, options: PostOptions): Promise<PostResult> {
+async function postJson(path: string, body: unknown, options: PostOptions): Promise<PostResult> {
 	const attempts = options.attempts ?? 3;
 	const timeoutMs = options.timeoutMs ?? 5000;
 	const backoff = options.backoffMs ?? ((attempt: number) => 1000 * 2 ** (attempt - 2));
 	const doFetch = options.fetchImpl ?? fetch;
 	const sleep = options.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
-	const url = `${options.apiUrl.replace(/\/+$/, "")}${REVISION_PATH}`;
+	const url = `${options.apiUrl.replace(/\/+$/, "")}${path}`;
 
 	let reason = "not sent";
 	for (let attempt = 1; attempt <= attempts; attempt++) {
@@ -92,7 +93,7 @@ export async function postRevisionNotice(notice: RevisionNotice, options: PostOp
 			const response = await doFetch(url, {
 				method: "POST",
 				headers: { "content-type": "application/json", "x-internal-api-key": options.apiKey },
-				body: JSON.stringify(notice),
+				body: JSON.stringify(body),
 				signal: AbortSignal.timeout(timeoutMs),
 			});
 			if (response.ok) return { ok: true, attempts: attempt };
@@ -103,4 +104,104 @@ export async function postRevisionNotice(notice: RevisionNotice, options: PostOp
 		}
 	}
 	return { ok: false, attempts, reason };
+}
+
+export function postRevisionNotice(notice: RevisionNotice, options: PostOptions): Promise<PostResult> {
+	return postJson(REVISION_PATH, notice, options);
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// The other review updates (eng-labs-monorepo PR #812): POST /internal/resume/notices
+// ─────────────────────────────────────────────────────────────────────────────
+
+export const NOTICES_PATH = "/internal/resume/notices";
+/** The most notices the API takes in one call; a bigger batch goes in several. */
+export const MAX_NOTICES = 200;
+
+type NoticeBase = { tenantId: string; requestedAt: string; reviewerUserId?: string };
+
+export type ResumeNotice =
+	| (NoticeBase & {
+			type: "approved";
+			studentUserId: string;
+			resumeId: string;
+			resumeName: string;
+			reviewerName: string;
+			stage: "FACULTY" | "PLACEMENT_OFFICE";
+	  })
+	| (NoticeBase & {
+			type: "lock_changed";
+			studentUserId: string;
+			resumeId: string;
+			resumeName: string;
+			reviewerName: string;
+			locked: boolean;
+			reason: string | null;
+	  })
+	| (NoticeBase & {
+			type: "section_returned";
+			facultyUserIds: string[];
+			sectionId: string;
+			sectionName: string;
+			reviewerName: string;
+			resumeCount: number;
+			notes: string | null;
+			hasVoiceNote: boolean;
+	  })
+	| (NoticeBase & {
+			type: "section_submitted_to_po";
+			sectionId: string;
+			sectionName: string;
+			facultyName: string;
+			resumeCount: number;
+	  })
+	| (NoticeBase & {
+			type: "resubmitted_to_po";
+			studentUserId: string;
+			resumeId: string;
+			resumeName: string;
+			studentName: string;
+			poUserId?: string;
+	  });
+
+/** The approval stage a status means, or null for a status that is not an approval. */
+export function approvalStage(status: string | null | undefined): "FACULTY" | "PLACEMENT_OFFICE" | null {
+	if (status === "FACULTY_VERIFIED") return "FACULTY";
+	if (status === "PO_VERIFIED" || status === "APPROVED") return "PLACEMENT_OFFICE";
+	return null;
+}
+
+/**
+ * True when moving from previous to next is a new approval for the student: next
+ * approves, at a stage the resume was not already approved at (PO_VERIFIED →
+ * APPROVED is the same placement-office approval, so it is not told twice).
+ */
+export function isNewApproval(previous: string | null | undefined, next: string): boolean {
+	const stage = approvalStage(next);
+	return stage !== null && approvalStage(previous) !== stage;
+}
+
+/** Free text cut to the API's limit, or null when empty. */
+export function shortText(value: string | null | undefined, max: number): string | null {
+	const trimmed = (value ?? "").trim();
+	if (!trimmed) return null;
+	return trimmed.length <= max ? trimmed : `${trimmed.slice(0, max - 1).trimEnd()}…`;
+}
+
+/** Ids, deduplicated, without empties. */
+export function uniqueIds(ids: Array<string | null | undefined>): string[] {
+	return [...new Set(ids.filter((id): id is string => typeof id === "string" && id.trim().length > 0))];
+}
+
+/**
+ * Sends notices in batches of MAX_NOTICES, one result per batch. Every batch is
+ * retried on its own; each notice carries its own requestedAt, so a retried
+ * batch sends nothing twice.
+ */
+export async function postResumeNotices(notices: ResumeNotice[], options: PostOptions): Promise<PostResult[]> {
+	const results: PostResult[] = [];
+	for (let start = 0; start < notices.length; start += MAX_NOTICES) {
+		results.push(await postJson(NOTICES_PATH, { notices: notices.slice(start, start + MAX_NOTICES) }, options));
+	}
+	return results;
 }

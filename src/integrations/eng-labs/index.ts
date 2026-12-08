@@ -6,6 +6,7 @@ export {
 	getAllSections,
 	getDescendantOrgUnitIds,
 	getEngLabsLearnerProfilesByEmails,
+	getEngLabsPeopleByEmails,
 	getEngLabsTenantsByEmails,
 	getEngLabsUserByEmail,
 	getFacultyList,

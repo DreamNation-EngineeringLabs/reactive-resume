@@ -1,7 +1,20 @@
 // Run: pnpm exec tsx --test src/integrations/eng-labs/notify.check.ts
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { buildRevisionNotice, isRevisionStatus, postRevisionNotice, type RevisionNotice, shortName } from "./notify";
+import {
+	approvalStage,
+	buildRevisionNotice,
+	isNewApproval,
+	isRevisionStatus,
+	MAX_NOTICES,
+	postResumeNotices,
+	postRevisionNotice,
+	type ResumeNotice,
+	type RevisionNotice,
+	shortName,
+	shortText,
+	uniqueIds,
+} from "./notify";
 
 const REQUESTED_AT = new Date("2026-12-08T05:00:00.000Z");
 
@@ -161,4 +174,77 @@ test("post: a call that hangs times out and is retried", async () => {
 	} finally {
 		clearInterval(keepAlive);
 	}
+});
+
+test("approval stage: faculty verified, or the placement office (PO verified / approved); nothing else", () => {
+	assert.equal(approvalStage("FACULTY_VERIFIED"), "FACULTY");
+	assert.equal(approvalStage("PO_VERIFIED"), "PLACEMENT_OFFICE");
+	assert.equal(approvalStage("APPROVED"), "PLACEMENT_OFFICE");
+	for (const status of ["DRAFT", "SUBMITTED_TO_PO", "FINALIZED_BY_FACULTY", "PO_REVISION_REQUESTED", null, undefined]) {
+		assert.equal(approvalStage(status), null, String(status));
+	}
+});
+
+test("a new approval: once per stage, so PO verified then approved tells the student once", () => {
+	assert.equal(isNewApproval("SUBMITTED_TO_FACULTY", "FACULTY_VERIFIED"), true);
+	assert.equal(isNewApproval("SUBMITTED_TO_PO", "PO_VERIFIED"), true);
+	assert.equal(isNewApproval("FACULTY_VERIFIED", "APPROVED"), true);
+	assert.equal(isNewApproval(undefined, "APPROVED"), true);
+	assert.equal(isNewApproval("PO_VERIFIED", "APPROVED"), false);
+	assert.equal(isNewApproval("APPROVED", "APPROVED"), false);
+	assert.equal(isNewApproval("FACULTY_VERIFIED", "FACULTY_VERIFIED"), false);
+	assert.equal(isNewApproval("FACULTY_VERIFIED", "SUBMITTED_TO_PO"), false);
+});
+
+test("free text: trimmed, null when empty, cut to the limit", () => {
+	assert.equal(shortText("  Fix the phone number ", 500), "Fix the phone number");
+	assert.equal(shortText("   ", 500), null);
+	assert.equal(shortText(undefined, 500), null);
+	const cut = shortText("x".repeat(1200), 1000);
+	assert.equal(cut?.length, 1000);
+	assert.ok(cut?.endsWith("…"));
+});
+
+test("ids: deduplicated, empties dropped, order kept", () => {
+	assert.deepEqual(uniqueIds([undefined, "u_priya", "", "u_ravi", "u_priya", null, "  "]), ["u_priya", "u_ravi"]);
+});
+
+const approvedNotice = (i: number): ResumeNotice => ({
+	type: "approved",
+	tenantId: "tenant_kits",
+	requestedAt: REQUESTED_AT.toISOString(),
+	studentUserId: `u_${i}`,
+	resumeId: `res_${i}`,
+	resumeName: "Resume",
+	reviewerName: "Ms. Rao",
+	stage: "PLACEMENT_OFFICE",
+});
+
+test("notices: one call to the notices route for a small batch", async () => {
+	const fake = fakeFetch([200]);
+	const results = await postResumeNotices([approvedNotice(1), approvedNotice(2)], options(fake.impl));
+	assert.deepEqual(results, [{ ok: true, attempts: 1 }]);
+	assert.equal(fake.calls[0].url, "https://api.example.com/internal/resume/notices");
+	assert.deepEqual(
+		JSON.parse(String(fake.calls[0].init.body)).notices.map((n: ResumeNotice) => n.type),
+		["approved", "approved"],
+	);
+});
+
+test("notices: a bulk approval over the API's limit goes in several calls, each retried on its own", async () => {
+	const fake = fakeFetch([200, 503, 200]);
+	const notices = Array.from({ length: MAX_NOTICES + 5 }, (_, i) => approvedNotice(i));
+	const results = await postResumeNotices(notices, options(fake.impl));
+	assert.deepEqual(results, [
+		{ ok: true, attempts: 1 },
+		{ ok: true, attempts: 2 },
+	]);
+	const sizes = fake.calls.map((c) => JSON.parse(String(c.init.body)).notices.length);
+	assert.deepEqual(sizes, [MAX_NOTICES, 5, 5]);
+});
+
+test("notices: nothing to send, no call", async () => {
+	const fake = fakeFetch([]);
+	assert.deepEqual(await postResumeNotices([], options(fake.impl)), []);
+	assert.equal(fake.calls.length, 0);
 });
