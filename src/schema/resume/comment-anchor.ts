@@ -155,36 +155,3 @@ export function changedAnchors(before: ResumeData, after: ResumeData): CommentAn
 
 	return out;
 }
-
-type EmailComment = { id: string; severity: string | null; content: string; anchor: CommentAnchor | null };
-
-/** The one email a student gets when a reviewer sends their review (instead of one per comment). */
-export function reviewSummaryEmail(input: {
-	studentName: string;
-	reviewerName: string;
-	resumeName: string;
-	approved: boolean;
-	comments: EmailComment[];
-	builderUrl: string;
-}) {
-	const lines = input.comments.map((c, i) => {
-		const tag = { HIGH: "[High] ", MEDIUM: "[Medium] ", LOW: "[Low] " }[c.severity ?? ""] ?? "";
-		const quote = c.anchor?.quote ? `On "${c.anchor.quote.exact}": ` : "";
-		const link = c.anchor ? `\n   ${input.builderUrl}?comment=${c.id}` : "";
-		return `${i + 1}. ${tag}${quote}${c.content}${link}`;
-	});
-
-	const verdict = input.approved
-		? `${input.reviewerName} approved your resume "${input.resumeName}".`
-		: `${input.reviewerName} reviewed your resume "${input.resumeName}" and asked for changes.`;
-	const body = lines.length
-		? `Open feedback (${lines.length}):\n\n${lines.join("\n\n")}`
-		: "There is no open feedback.";
-
-	return {
-		subject: input.approved
-			? `Your resume was approved: ${input.resumeName}`
-			: `Feedback on your resume: ${input.resumeName}`,
-		text: `Hello ${input.studentName},\n\n${verdict}\n\n${body}\n\nOpen your resume: ${input.builderUrl}`,
-	};
-}

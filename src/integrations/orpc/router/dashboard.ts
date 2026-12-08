@@ -36,7 +36,7 @@ import {
 	getUnitSchemaTypes,
 } from "@/integrations/eng-labs";
 import type { EngLabsLearnerProfile, OrgUnitRow, PlacementPackage, Section } from "@/integrations/eng-labs/types";
-import { REVIEW_VERDICTS, reviewSummaryEmail } from "@/schema/resume/comment-anchor";
+import { buildRevisionNotice, isRevisionStatus, postRevisionNotice } from "@/integrations/eng-labs/notify";
 import { derror, dlog } from "@/utils/debug";
 import { env } from "@/utils/env";
 import { ActorType, canChangeReviewStatus, PO_STAGE_BLOCKED_MESSAGE } from "@/utils/roles";
@@ -1278,7 +1278,7 @@ export const updateStatus = protectedProcedure
 		}
 
 		// Someone else reviewed it while this reviewer had the page open. Refuse rather than overwrite:
-		// both verdicts email the student, and the loser's message would contradict the stored status.
+		// the student is told the first verdict, and the loser's would contradict the stored status.
 		if (input.expectedStatus && input.expectedStatus !== currentStatus) {
 			throw new ORPCError("CONFLICT", {
 				message: `This resume moved to ${currentStatus} while you were reviewing it. Reload to see the latest.`,
@@ -1297,43 +1297,71 @@ export const updateStatus = protectedProcedure
 			actorType,
 		});
 
-		const verdict = REVIEW_VERDICTS[input.status];
-		// Not awaited: the verdict is saved; a slow mail server shouldn't hold up the reviewer (errors are logged).
-		if (verdict) void emailReviewSummary(input.resumeId, context.user.name, verdict === "approved");
+		// Not awaited: the verdict is saved; a slow notice must not hold up the reviewer (errors are logged).
+		if (isRevisionStatus(input.status)) {
+			void notifyRevisionRequested({
+				resumeId: input.resumeId,
+				reviewer: context.user,
+				isPlacementOfficer: actorType === ActorType.PLACEMENT_OFFICER,
+				requestedAt: new Date(),
+			});
+		}
 
 		return { success: true };
 	});
 
-/** Emails the student once per review, listing every open comment with a link straight to it. */
-async function emailReviewSummary(resumeId: string, reviewerName: string, approved: boolean) {
+/**
+ * Asks Polymath to tell the student their resume was sent back: an in-app
+ * notification and an email with the number of open comments
+ * (src/integrations/eng-labs/notify.ts). Off until MAIN_APP_API_URL and
+ * INTERNAL_API_KEY are set.
+ */
+async function notifyRevisionRequested(input: {
+	resumeId: string;
+	reviewer: { name: string; email: string };
+	isPlacementOfficer: boolean;
+	requestedAt: Date;
+}) {
 	try {
-		const { sendEmail } = await import("@/integrations/email/service");
+		if (!env.MAIN_APP_API_URL || !env.INTERNAL_API_KEY) {
+			console.warn("[NOTIFY] MAIN_APP_API_URL or INTERNAL_API_KEY not set; revision notice not sent", {
+				resumeId: input.resumeId,
+			});
+			return;
+		}
 		const [row] = await db
-			.select({ name: schema.resume.name, studentName: schema.user.name, email: schema.user.email })
+			.select({ name: schema.resume.name, email: schema.user.email })
 			.from(schema.resume)
 			.innerJoin(schema.user, eq(schema.user.id, schema.resume.userId))
-			.where(eq(schema.resume.id, resumeId))
+			.where(eq(schema.resume.id, input.resumeId))
 			.limit(1);
 		if (!row) return;
 
-		const comments = await db
-			.select()
-			.from(schema.resumeComment)
-			.where(eq(schema.resumeComment.resumeId, resumeId))
-			.orderBy(schema.resumeComment.createdAt);
-		const open = comments.filter((c) => !c.parentId && c.status !== "RESOLVED");
-
-		const mail = reviewSummaryEmail({
-			studentName: row.studentName,
-			reviewerName: reviewerName || "Your reviewer",
-			resumeName: row.name,
-			approved,
-			comments: open,
-			builderUrl: `${env.APP_URL}/resume/builder/${resumeId}`,
+		const [student, reviewer, comments] = await Promise.all([
+			getEngLabsUserByEmail(row.email),
+			getEngLabsUserByEmail(input.reviewer.email),
+			db
+				.select({ parentId: schema.resumeComment.parentId, status: schema.resumeComment.status })
+				.from(schema.resumeComment)
+				.where(eq(schema.resumeComment.resumeId, input.resumeId)),
+		]);
+		const notice = buildRevisionNotice({
+			student,
+			reviewer: { id: reviewer?.id, name: input.reviewer.name, isPlacementOfficer: input.isPlacementOfficer },
+			resume: { id: input.resumeId, name: row.name },
+			openCommentCount: comments.filter((c) => !c.parentId && c.status !== "RESOLVED").length,
+			requestedAt: input.requestedAt,
 		});
-		await sendEmail({ to: row.email, ...mail });
+		if (!notice) {
+			console.warn("[NOTIFY] Student not found on Polymath; revision notice not sent", { resumeId: input.resumeId });
+			return;
+		}
+
+		const result = await postRevisionNotice(notice, { apiUrl: env.MAIN_APP_API_URL, apiKey: env.INTERNAL_API_KEY });
+		if (result.ok) console.info("[NOTIFY] Revision notice sent", { resumeId: input.resumeId, attempts: result.attempts });
+		else console.error("[NOTIFY] Revision notice failed", { resumeId: input.resumeId, ...result });
 	} catch (error) {
-		console.error("[REVIEW] Failed to email the review summary:", error);
+		console.error("[NOTIFY] Revision notice failed", { resumeId: input.resumeId }, error);
 	}
 }
 

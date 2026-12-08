@@ -58,6 +58,8 @@ export const env = createEnv({
 		// Main App API (for placement access checks)
 		MAIN_APP_API_URL: z.url({ protocol: /https?/ }).optional(),
 		INTERNAL_API_SECRET: z.string().min(1).optional(),
+		// Shared key for calling the Main App API's internal routes (x-internal-api-key), e.g. revision notices.
+		INTERNAL_API_KEY: z.string().min(1).optional(),
 
 		// Social Auth (Google)
 		GOOGLE_CLIENT_ID: z.string().min(1).optional(),
