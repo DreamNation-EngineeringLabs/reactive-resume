@@ -1,6 +1,7 @@
 import { createAnthropic } from "@ai-sdk/anthropic";
 import { createGoogleGenerativeAI } from "@ai-sdk/google";
 import { createOpenAI } from "@ai-sdk/openai";
+import { ORPCError } from "@orpc/client";
 import { streamToEventIterator } from "@orpc/server";
 import {
 	convertToModelMessages,
@@ -16,6 +17,7 @@ import { createOllama } from "ai-sdk-ollama";
 import { match } from "ts-pattern";
 import type { ZodError } from "zod";
 import z, { flattenError } from "zod";
+import { keyForProvider } from "@/integrations/ai/credentials";
 import chatSystemPromptTemplate from "@/integrations/ai/prompts/chat-system.md?raw";
 import docxParserSystemPrompt from "@/integrations/ai/prompts/docx-parser-system.md?raw";
 import docxParserUserPrompt from "@/integrations/ai/prompts/docx-parser-user.md?raw";
@@ -41,8 +43,17 @@ type GetModelInput = {
 };
 
 function getModel(input: GetModelInput) {
-	const { provider, model, apiKey } = input;
+	const { provider, model } = input;
 	const baseURL = input.baseURL || undefined;
+
+	// Always hand the SDK a string: given undefined, it reads the server key from process.env and would
+	// send it to the caller's baseURL (the chat route passes its input straight here).
+	const apiKey = keyForProvider(provider, input.apiKey);
+	if (apiKey === null) {
+		throw new ORPCError("BAD_REQUEST", {
+			message: "Add your API key for this AI provider in Settings, then try again.",
+		});
+	}
 
 	return match(provider)
 		.with("openai", () => createOpenAI({ apiKey, baseURL }).languageModel(model))

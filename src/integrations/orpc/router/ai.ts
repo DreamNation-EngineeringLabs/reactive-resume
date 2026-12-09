@@ -3,6 +3,7 @@ import { type } from "@orpc/server";
 import { AISDKError, type UIMessage } from "ai";
 import { OllamaError } from "ai-sdk-ollama";
 import z, { ZodError } from "zod";
+import { resolveAICredentials } from "@/integrations/ai/credentials";
 import type { ResumeData } from "@/schema/resume/data";
 import { env } from "@/utils/env";
 import { protectedProcedure } from "../context";
@@ -15,23 +16,25 @@ import {
 	formatZodError,
 } from "../services/ai";
 
-// Helper to merge optional credentials with environment defaults
+// The caller's own key with their choices, or the server key with the server's settings only
+// (see resolveAICredentials: the server key must never go to a caller-chosen baseURL).
 function getAICredentialsWithDefaults(
 	input?: Partial<z.infer<typeof aiCredentialsSchema>>,
 ): z.infer<typeof aiCredentialsSchema> {
-	const provider = (input?.provider || "openai") as z.infer<typeof aiProviderSchema>;
-	const model = input?.model || env.OPENAI_MODEL;
-	const apiKey = input?.apiKey || env.OPENAI_API_KEY || "";
-	const baseURL = input?.baseURL || env.OPENAI_BASE_URL;
+	const credentials = resolveAICredentials(input, {
+		apiKey: env.OPENAI_API_KEY,
+		model: env.OPENAI_MODEL,
+		baseURL: env.OPENAI_BASE_URL,
+	});
 
-	if (!apiKey) {
+	if (!credentials) {
 		// A plain Error reached users as "Internal server error"; say what is missing instead.
 		throw new ORPCError("SERVICE_UNAVAILABLE", {
 			message: "AI features aren't set up on this server yet (no OPENAI_API_KEY). Ask your administrator.",
 		});
 	}
 
-	return { provider, model, apiKey, baseURL };
+	return credentials;
 }
 
 type AIProvider = z.infer<typeof aiProviderSchema>;
