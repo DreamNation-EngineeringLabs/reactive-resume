@@ -18,6 +18,7 @@ import {
 	getAllOrgUnits,
 	getDescendantOrgUnitIds,
 	getEngLabsLearnerProfilesByEmails,
+	getEngLabsPeopleByEmails,
 	getEngLabsUserByEmail,
 	getInstructorPackages,
 	getInstructorSections,
@@ -36,7 +37,18 @@ import {
 	getUnitSchemaTypes,
 } from "@/integrations/eng-labs";
 import type { EngLabsLearnerProfile, OrgUnitRow, PlacementPackage, Section } from "@/integrations/eng-labs/types";
-import { buildRevisionNotice, isRevisionStatus, postRevisionNotice } from "@/integrations/eng-labs/notify";
+import {
+	approvalStage,
+	buildRevisionNotice,
+	isNewApproval,
+	isRevisionStatus,
+	postResumeNotices,
+	postRevisionNotice,
+	type ResumeNotice,
+	shortName,
+	shortText,
+	uniqueIds,
+} from "@/integrations/eng-labs/notify";
 import { derror, dlog } from "@/utils/debug";
 import { env } from "@/utils/env";
 import { ActorType, canChangeReviewStatus, PO_STAGE_BLOCKED_MESSAGE } from "@/utils/roles";
@@ -1155,6 +1167,39 @@ export const submitResume = protectedProcedure
 			actorType: "LEARNER",
 		});
 
+		// Back to the placement office: tell the officer who asked for the changes (not awaited).
+		if (nextStatus === "RESUBMITTED_TO_PO") {
+			const requestedAt = new Date().toISOString();
+			sendNoticesInBackground("Resubmission notice", async () => {
+				const [students, asked] = await Promise.all([
+					resumeStudents([input.resumeId]),
+					db
+						.select({ changedBy: schema.resumeHistory.changedBy })
+						.from(schema.resumeHistory)
+						.where(
+							and(
+								eq(schema.resumeHistory.resumeId, input.resumeId),
+								eq(schema.resumeHistory.action, "PO_REVISION_REQUESTED"),
+							),
+						)
+						.orderBy(desc(schema.resumeHistory.createdAt))
+						.limit(1),
+				]);
+				return students.map(
+					(s): ResumeNotice => ({
+						type: "resubmitted_to_po",
+						tenantId: s.tenantId,
+						requestedAt,
+						studentUserId: s.studentUserId,
+						resumeId: s.resumeId,
+						resumeName: s.resumeName,
+						studentName: s.studentName,
+						...(asked[0]?.changedBy ? { poUserId: asked[0].changedBy } : {}),
+					}),
+				);
+			});
+		}
+
 		return { success: true };
 	});
 
@@ -1181,6 +1226,11 @@ export const approveResume = protectedProcedure
 		await assertReviewStaff(context.user, input.resumeId);
 
 		const tenantId = await resolveServerTenantId(context.user.email, input.tenantId);
+		const [before] = await db
+			.select({ reviewStatus: schema.resume.reviewStatus })
+			.from(schema.resume)
+			.where(eq(schema.resume.id, input.resumeId))
+			.limit(1);
 
 		await updateResumeStatus({
 			resumeId: input.resumeId,
@@ -1190,6 +1240,10 @@ export const approveResume = protectedProcedure
 			changedBy: await actorId(context.user),
 			actorType: "PLACEMENT_OFFICER",
 		});
+
+		if (isNewApproval(before?.reviewStatus, "PO_VERIFIED")) {
+			notifyApproved([input.resumeId], context.user, "PLACEMENT_OFFICE");
+		}
 
 		return { success: true };
 	});
@@ -1215,12 +1269,42 @@ export const toggleResumeLock = protectedProcedure
 	.handler(async ({ context, input }) => {
 		const { toggleLock } = await import("@/integrations/drizzle/services/resume-feedback.service");
 		await assertReviewStaff(context.user, input.resumeId);
+		const [before] = await db
+			.select({ isLocked: schema.resume.isLocked })
+			.from(schema.resume)
+			.where(eq(schema.resume.id, input.resumeId))
+			.limit(1);
 
 		await toggleLock({
 			resumeId: input.resumeId,
 			isLocked: input.isLocked,
 			reason: input.reason,
 		});
+
+		if (before && before.isLocked !== input.isLocked) {
+			const requestedAt = new Date().toISOString();
+			const reviewer = context.user;
+			sendNoticesInBackground("Lock notice", async () => {
+				const [students, me] = await Promise.all([
+					resumeStudents([input.resumeId]),
+					getEngLabsUserByEmail(reviewer.email),
+				]);
+				return students.map(
+					(s): ResumeNotice => ({
+						type: "lock_changed",
+						tenantId: s.tenantId,
+						requestedAt,
+						...(me?.id ? { reviewerUserId: me.id } : {}),
+						studentUserId: s.studentUserId,
+						resumeId: s.resumeId,
+						resumeName: s.resumeName,
+						reviewerName: shortName(reviewer.name, "Your reviewer"),
+						locked: input.isLocked,
+						reason: shortText(input.reason, 500),
+					}),
+				);
+			});
+		}
 
 		return { success: true };
 	});
@@ -1306,6 +1390,10 @@ export const updateStatus = protectedProcedure
 				requestedAt: new Date(),
 			});
 		}
+		const stage = approvalStage(input.status);
+		if (stage && isNewApproval(currentStatus, input.status)) {
+			notifyApproved([input.resumeId], context.user, stage);
+		}
 
 		return { success: true };
 	});
@@ -1366,6 +1454,128 @@ async function notifyRevisionRequested(input: {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
+// Review updates sent through Polymath (src/integrations/eng-labs/notify.ts)
+// ─────────────────────────────────────────────────────────────────────────────
+
+/**
+ * Builds notices and sends them in the background. Callers do not await it: the
+ * action is already saved, and a slow or failed notice must not hold it up or
+ * fail it. Off (with a warning) until MAIN_APP_API_URL and INTERNAL_API_KEY are set.
+ */
+function sendNoticesInBackground(label: string, build: () => Promise<ResumeNotice[]>) {
+	void (async () => {
+		try {
+			if (!env.MAIN_APP_API_URL || !env.INTERNAL_API_KEY) {
+				console.warn(`[NOTIFY] MAIN_APP_API_URL or INTERNAL_API_KEY not set; ${label} not sent`);
+				return;
+			}
+			const notices = await build();
+			if (notices.length === 0) return;
+			const results = await postResumeNotices(notices, {
+				apiUrl: env.MAIN_APP_API_URL,
+				apiKey: env.INTERNAL_API_KEY,
+			});
+			const failed = results.filter((r) => !r.ok);
+			if (failed.length === 0) console.info(`[NOTIFY] ${label} sent`, { notices: notices.length });
+			else console.error(`[NOTIFY] ${label} failed`, { notices: notices.length, failed });
+		} catch (error) {
+			console.error(`[NOTIFY] ${label} failed`, error);
+		}
+	})();
+}
+
+type ResumeStudent = {
+	resumeId: string;
+	resumeName: string;
+	studentUserId: string;
+	studentName: string;
+	tenantId: string;
+	sectionId?: string;
+};
+
+/** Each resume with its student's Polymath account (id, name, college, section); one query each side. */
+async function resumeStudents(resumeIds: string[]): Promise<ResumeStudent[]> {
+	if (resumeIds.length === 0) return [];
+	const rows = await db
+		.select({ id: schema.resume.id, name: schema.resume.name, email: schema.user.email })
+		.from(schema.resume)
+		.innerJoin(schema.user, eq(schema.user.id, schema.resume.userId))
+		.where(inArray(schema.resume.id, resumeIds));
+	const people = await getEngLabsPeopleByEmails(rows.map((r) => r.email));
+	return rows.flatMap((r) => {
+		const person = people.get(r.email.trim().toLowerCase());
+		if (!person?.tenantId) return [];
+		return [
+			{
+				resumeId: r.id,
+				resumeName: shortName(r.name, "Your resume"),
+				studentUserId: person.id,
+				studentName: shortName(person.name, "A student"),
+				tenantId: person.tenantId,
+				sectionId: person.sectionId,
+			},
+		];
+	});
+}
+
+/** Tells each resume's student it was approved at this stage (faculty, or the placement office). */
+function notifyApproved(
+	resumeIds: string[],
+	reviewer: { name: string; email: string },
+	stage: "FACULTY" | "PLACEMENT_OFFICE",
+) {
+	if (resumeIds.length === 0) return;
+	const requestedAt = new Date().toISOString();
+	sendNoticesInBackground("Approval notice", async () => {
+		const [students, me] = await Promise.all([resumeStudents(resumeIds), getEngLabsUserByEmail(reviewer.email)]);
+		return students.map(
+			(s): ResumeNotice => ({
+				type: "approved",
+				tenantId: s.tenantId,
+				requestedAt,
+				...(me?.id ? { reviewerUserId: me.id } : {}),
+				studentUserId: s.studentUserId,
+				resumeId: s.resumeId,
+				resumeName: s.resumeName,
+				reviewerName: shortName(reviewer.name, "Your reviewer"),
+				stage,
+			}),
+		);
+	});
+}
+
+/** Tells the placement officers which sections faculty just submitted: one notice per section. */
+function notifySectionsSubmitted(resumeIds: string[], faculty: { name: string; email: string }) {
+	const requestedAt = new Date().toISOString();
+	sendNoticesInBackground("Section submitted notice", async () => {
+		const [students, me] = await Promise.all([resumeStudents(resumeIds), getEngLabsUserByEmail(faculty.email)]);
+		const bySection = new Map<string, { tenantId: string; sectionId: string; count: number }>();
+		for (const s of students) {
+			if (!s.sectionId) continue;
+			const key = `${s.tenantId}:${s.sectionId}`;
+			const entry = bySection.get(key) ?? { tenantId: s.tenantId, sectionId: s.sectionId, count: 0 };
+			entry.count++;
+			bySection.set(key, entry);
+		}
+		if (bySection.size === 0) return [];
+		const sections = await getSectionsByIds([...new Set([...bySection.values()].map((e) => e.sectionId))]);
+		const names = new Map(sections.map((section) => [section.id, section.name]));
+		return [...bySection.values()].map(
+			(e): ResumeNotice => ({
+				type: "section_submitted_to_po",
+				tenantId: e.tenantId,
+				requestedAt,
+				...(me?.id ? { reviewerUserId: me.id } : {}),
+				sectionId: e.sectionId,
+				sectionName: shortName(names.get(e.sectionId), "A section"),
+				facultyName: shortName(faculty.name, "Your faculty"),
+				resumeCount: e.count,
+			}),
+		);
+	});
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
 // Bulk Update Resumes (Faculty/PO action)
 // ─────────────────────────────────────────────────────────────────────────────
 
@@ -1395,6 +1605,14 @@ export const bulkUpdateResumes = protectedProcedure
 		const actorType = toActorType(reviewerType) as Exclude<ActorType, "LEARNER">;
 
 		const tenantId = (await resolveServerTenantId(context.user.email, input.tenantId)) ?? input.tenantId;
+		const ids = input.resumes.map((r) => r.id);
+		const before = ids.length
+			? await db
+					.select({ id: schema.resume.id, reviewStatus: schema.resume.reviewStatus })
+					.from(schema.resume)
+					.where(inArray(schema.resume.id, ids))
+			: [];
+		const previous = new Map(before.map((r) => [r.id, r.reviewStatus]));
 
 		await bulkUpdateSectionResumes({
 			resumes: input.resumes,
@@ -1403,6 +1621,19 @@ export const bulkUpdateResumes = protectedProcedure
 			changedBy: await actorId(context.user),
 			actorType,
 		});
+
+		// Not awaited: the statuses are saved; notices go out in the background.
+		const stage = approvalStage(input.status);
+		const changed = ids.filter((id) => previous.get(id) !== input.status);
+		if (stage) {
+			notifyApproved(
+				ids.filter((id) => isNewApproval(previous.get(id), input.status)),
+				context.user,
+				stage,
+			);
+		} else if (input.status === "SUBMITTED_TO_PO" && changed.length > 0) {
+			notifySectionsSubmitted(changed, context.user);
+		}
 
 		return { success: true };
 	});
@@ -1627,6 +1858,54 @@ export const poReviewSection = protectedProcedure
 			changedBy: await actorId(context.user),
 			actorType: "PLACEMENT_OFFICER",
 		});
+
+		// 3. Tell the faculty who submitted these resumes to the placement office (not awaited).
+		const ids = input.resumes.map((r) => r.id);
+		if (tenantId && ids.length > 0) {
+			const requestedAt = new Date().toISOString();
+			const reviewer = context.user;
+			sendNoticesInBackground("Section returned notice", async () => {
+				const [submissions, sections, me] = await Promise.all([
+					db
+						.select({ resumeId: schema.resumeHistory.resumeId, changedBy: schema.resumeHistory.changedBy })
+						.from(schema.resumeHistory)
+						.where(
+							and(
+								inArray(schema.resumeHistory.resumeId, ids),
+								eq(schema.resumeHistory.action, "SUBMITTED_TO_PO"),
+							),
+						)
+						.orderBy(desc(schema.resumeHistory.createdAt)),
+					getSectionsByIds([input.sectionId]),
+					getEngLabsUserByEmail(reviewer.email),
+				]);
+				// The latest submission of each resume says who sent it to the placement office.
+				const submittedBy = new Map<string, string>();
+				for (const row of submissions) if (!submittedBy.has(row.resumeId)) submittedBy.set(row.resumeId, row.changedBy);
+				const facultyUserIds = uniqueIds([input.facultyId, ...submittedBy.values()]).slice(0, 50);
+				if (facultyUserIds.length === 0) {
+					console.warn("[NOTIFY] No faculty found for a returned section; notice not sent", {
+						sectionId: input.sectionId,
+					});
+					return [];
+				}
+				return [
+					{
+						type: "section_returned",
+						tenantId,
+						requestedAt,
+						...(me?.id ? { reviewerUserId: me.id } : {}),
+						facultyUserIds,
+						sectionId: input.sectionId,
+						sectionName: shortName(sections[0]?.name, "Your section"),
+						reviewerName: shortName(reviewer.name, "The placement office"),
+						resumeCount: ids.length,
+						notes: shortText(input.reviewNotes, 1000),
+						hasVoiceNote: Boolean(input.voiceNoteUrl),
+					},
+				];
+			});
+		}
 
 		return { success: true };
 	});
